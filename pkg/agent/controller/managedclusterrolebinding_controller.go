@@ -180,8 +180,14 @@ func (r *ManagedClusterRoleBindingReconciler) deleteAssociatedResources(managedC
 	}
 	subjects := getSubject(*managedCRB)
 	owned := func(name string, lbls map[string]string, ref rbac.RoleRef, subs []rbac.Subject) bool {
-		return name == managedCRB.Name && sel.Matches(labels.Set(lbls)) &&
-			ref == roleRef && apiequality.Semantic.DeepEqual(normSubjects(subs), normSubjects(subjects))
+		if name != managedCRB.Name || !sel.Matches(labels.Set(lbls)) {
+			return false
+		}
+		if !sel.Empty() {
+			return true // the labels copied from the MCRB identify the binding
+		}
+		// Without labels, the name alone could match a binding the agent did not create.
+		return ref == roleRef && apiequality.Semantic.DeepEqual(normSubjects(subs), normSubjects(subjects))
 	}
 
 	var crb rbac.ClusterRoleBinding
@@ -239,11 +245,20 @@ func bindingLabels(managedCRB *authzv1alpah1.ManagedClusterRoleBinding) map[stri
 	return out
 }
 
+// normSubjects fills in the apiGroup the API server defaults for User and Group subjects, so that
+// subjects written with an empty apiGroup compare equal to the stored ones.
 func normSubjects(subs []rbac.Subject) []rbac.Subject {
 	if len(subs) == 0 {
 		return nil
 	}
-	return subs
+	out := make([]rbac.Subject, len(subs))
+	for i, sub := range subs {
+		if sub.APIGroup == "" && (sub.Kind == rbac.UserKind || sub.Kind == rbac.GroupKind) {
+			sub.APIGroup = rbac.GroupName
+		}
+		out[i] = sub
+	}
+	return out
 }
 
 // SetupWithManager sets up the controller with the Manager.
