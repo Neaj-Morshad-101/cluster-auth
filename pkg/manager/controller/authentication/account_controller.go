@@ -18,8 +18,10 @@ package authentication
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"strings"
+	"time"
 
 	authenticationv1alpha1 "github.com/kluster-manager/cluster-auth/apis/authentication/v1alpha1"
 	"github.com/kluster-manager/cluster-auth/pkg/common"
@@ -63,12 +65,16 @@ func (r *AccountReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 	}
 	if err = validateUsername(acc); err != nil {
-		// The Account's ServiceAccount may impersonate spec.username, so an Account must not name an
-		// identity other than its own. Remove any impersonation grant made for it before.
-		if delErr := r.deleteImpersonateClusterRoleAndRoleBinding(ctx, acc); delErr != nil {
+		// The Account's ServiceAccount may impersonate spec.username, and cluster-gateway impersonates
+		// spec.username on managed clusters for it, so an Account must not name an identity other than
+		// its own. Remove what was granted for it before.
+		if delErr := r.revokeAccount(ctx, acc); delErr != nil {
 			return reconcile.Result{}, delErr
 		}
-		return reconcile.Result{}, reconcile.TerminalError(r.setStatusFailed(ctx, acc, err))
+		if statusErr := r.setStatusInvalid(ctx, acc, err); statusErr != nil {
+			return reconcile.Result{}, statusErr
+		}
+		return reconcile.Result{}, reconcile.TerminalError(err)
 	}
 
 	if err = r.createServiceAccount(ctx, acc); err != nil {
@@ -79,7 +85,12 @@ func (r *AccountReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return reconcile.Result{}, r.setStatusFailed(ctx, acc, err)
 	}
 
-	if err = r.createImpersonateClusterRoleAndRoleBinding(ctx, acc); err != nil {
+	var result reconcile.Result
+	if err = r.createImpersonateClusterRoleAndRoleBinding(ctx, acc); goerrors.Is(err, errNamespaceNotFound) {
+		// Nothing can be impersonated in a namespace that does not exist; grant it once it does.
+		logger.Info("ServiceAccount namespace not found, retrying later", "username", acc.Spec.Username)
+		result.RequeueAfter = time.Minute
+	} else if err != nil {
 		return reconcile.Result{}, r.setStatusFailed(ctx, acc, err)
 	}
 
@@ -90,7 +101,7 @@ func (r *AccountReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 	}
 
-	return reconcile.Result{}, nil
+	return result, nil
 }
 
 func (r *AccountReconciler) createServiceAccount(ctx context.Context, acc *authenticationv1alpha1.Account) error {
@@ -221,18 +232,8 @@ func (r *AccountReconciler) createImpersonateClusterRoleAndRoleBinding(ctx conte
 		},
 	}
 
-	if strings.Contains(acc.Spec.Username, common.ServiceAccountPrefix) {
-		name, namespace, err := utils.ExtractServiceAccountNameAndNamespace(acc.Spec.Username)
-		if err != nil {
-			return err
-		}
-
-		// A ServiceAccount is impersonated in its namespace, so the grant is a Role in that namespace.
-		// A ClusterRole with resourceNames would allow a ServiceAccount of that name in every namespace.
-		if err := r.createImpersonateServiceAccountRoleAndRoleBinding(ctx, acc, namespace, name, sub); err != nil {
-			return err
-		}
-	} else {
+	isSA := strings.Contains(acc.Spec.Username, common.ServiceAccountPrefix)
+	if !isSA {
 		rules = append(rules, rbac.PolicyRule{
 			APIGroups:     []string{""},
 			Resources:     []string{"users"},
@@ -287,6 +288,57 @@ func (r *AccountReconciler) createImpersonateClusterRoleAndRoleBinding(ctx conte
 		return err
 	}
 
+	if !isSA {
+		return r.deleteImpersonateRoles(ctx, acc, "")
+	}
+	// A ServiceAccount is impersonated in its namespace, so the grant is a Role in that namespace,
+	// made after the ClusterRole above no longer grants it: a ClusterRole with resourceNames would
+	// allow a ServiceAccount of that name in every namespace.
+	name, namespace, err := utils.ExtractServiceAccountNameAndNamespace(acc.Spec.Username)
+	if err != nil {
+		return err
+	}
+	if err := r.deleteImpersonateRoles(ctx, acc, namespace); err != nil {
+		return err
+	}
+	if err := r.Get(ctx, client.ObjectKey{Name: namespace}, &core.Namespace{}); err != nil {
+		if errors.IsNotFound(err) {
+			return fmt.Errorf("%w: %s", errNamespaceNotFound, namespace)
+		}
+		return err
+	}
+	return r.createImpersonateServiceAccountRoleAndRoleBinding(ctx, acc, namespace, name, sub)
+}
+
+// errNamespaceNotFound is returned when the namespace of a ServiceAccount-type Account does not exist.
+var errNamespaceNotFound = goerrors.New("namespace not found")
+
+// deleteImpersonateRoles deletes the impersonation Roles and RoleBindings controlled by acc in
+// every namespace other than keepNamespace.
+func (r *AccountReconciler) deleteImpersonateRoles(ctx context.Context, acc *authenticationv1alpha1.Account, keepNamespace string) error {
+	var roles rbac.RoleList
+	if err := r.List(ctx, &roles); err != nil {
+		return err
+	}
+	var rbs rbac.RoleBindingList
+	if err := r.List(ctx, &rbs); err != nil {
+		return err
+	}
+	objs := make([]client.Object, 0, len(roles.Items)+len(rbs.Items))
+	for i := range roles.Items {
+		objs = append(objs, &roles.Items[i])
+	}
+	for i := range rbs.Items {
+		objs = append(objs, &rbs.Items[i])
+	}
+	for _, obj := range objs {
+		if obj.GetName() != impersonateName(acc) || obj.GetNamespace() == keepNamespace || !metav1.IsControlledBy(obj, acc) {
+			continue
+		}
+		if err := r.Delete(ctx, obj); client.IgnoreNotFound(err) != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -345,24 +397,33 @@ func (r *AccountReconciler) createImpersonateServiceAccountRoleAndRoleBinding(ct
 	return err
 }
 
-// deleteImpersonateClusterRoleAndRoleBinding deletes the impersonation ClusterRole and
-// ClusterRoleBinding of acc, if acc controls them.
-func (r *AccountReconciler) deleteImpersonateClusterRoleAndRoleBinding(ctx context.Context, acc *authenticationv1alpha1.Account) error {
-	for _, obj := range []client.Object{&rbac.ClusterRoleBinding{}, &rbac.ClusterRole{}} {
-		if err := r.Get(ctx, client.ObjectKey{Name: impersonateName(acc)}, obj); err != nil {
+// revokeAccount deletes what acc was granted, if acc controls it: the impersonation ClusterRole,
+// ClusterRoleBinding, Roles and RoleBindings, and the cluster-gateway proxy ClusterRoleBinding.
+func (r *AccountReconciler) revokeAccount(ctx context.Context, acc *authenticationv1alpha1.Account) error {
+	keys := []struct {
+		obj  client.Object
+		name string
+	}{
+		{&rbac.ClusterRoleBinding{}, impersonateName(acc)},
+		{&rbac.ClusterRole{}, impersonateName(acc)},
+		{&rbac.ClusterRoleBinding{}, fmt.Sprintf("%s.proxy", acc.Name)},
+		{&rbac.ClusterRoleBinding{}, fmt.Sprintf("ace.%s.proxy", acc.Name)},
+	}
+	for _, k := range keys {
+		if err := r.Get(ctx, client.ObjectKey{Name: k.name}, k.obj); err != nil {
 			if errors.IsNotFound(err) {
 				continue
 			}
 			return err
 		}
-		if !metav1.IsControlledBy(obj, acc) {
+		if !metav1.IsControlledBy(k.obj, acc) {
 			continue
 		}
-		if err := r.Delete(ctx, obj); client.IgnoreNotFound(err) != nil {
+		if err := r.Delete(ctx, k.obj); client.IgnoreNotFound(err) != nil {
 			return err
 		}
 	}
-	return nil
+	return r.deleteImpersonateRoles(ctx, acc, "")
 }
 
 func impersonateName(acc *authenticationv1alpha1.Account) string {
@@ -404,6 +465,22 @@ func (r *AccountReconciler) setStatusFailed(ctx context.Context, acc *authentica
 		return fmt.Errorf("failed to update status to Failed: %w", updateErr)
 	}
 	return err
+}
+
+// setStatusInvalid marks acc Failed for reason err and clears status.serviceAccountRef, through which
+// cluster-gateway finds the Account of a ServiceAccount token and impersonates its username.
+func (r *AccountReconciler) setStatusInvalid(ctx context.Context, acc *authenticationv1alpha1.Account, err error) error {
+	if err := r.Get(ctx, client.ObjectKeyFromObject(acc), acc); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	acc.Status.Phase = authenticationv1alpha1.AccountPhaseFailed
+	setAccountType(acc)
+	acc.Status.ServiceAccountRef = nil
+	acc.Status.Conditions = r.updateConditions(acc.Status.Conditions, "ReconciliationFailed", err.Error())
+	if updateErr := r.Client.Status().Update(ctx, acc); updateErr != nil {
+		return fmt.Errorf("failed to update status to Failed: %w", updateErr)
+	}
+	return nil
 }
 
 func (r *AccountReconciler) setStatusSuccess(ctx context.Context, acc *authenticationv1alpha1.Account, message string) error {

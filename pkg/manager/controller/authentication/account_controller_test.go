@@ -33,6 +33,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -57,7 +58,44 @@ func tokenSecret(accName string) *core.Secret {
 	}
 }
 
+func namespace(name string) *core.Namespace {
+	return &core.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
+}
+
+// oldSAClusterRole is the ClusterRole an older version made for a ServiceAccount-type Account: it
+// allows the ServiceAccount name in every namespace.
+func oldSAClusterRole(accName string) *rbac.ClusterRole {
+	return &rbac.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: accName + ".impersonate"},
+		Rules: []rbac.PolicyRule{{
+			APIGroups: []string{""}, Resources: []string{"serviceaccounts"},
+			Verbs: []string{"impersonate"}, ResourceNames: []string{"trickster"},
+		}},
+	}
+}
+
+func grantsServiceAccounts(t *testing.T, r *AccountReconciler, accName string) bool {
+	t.Helper()
+	var cr rbac.ClusterRole
+	if err := r.Get(context.Background(), client.ObjectKey{Name: accName + ".impersonate"}, &cr); err != nil {
+		t.Fatal(err)
+	}
+	for _, rule := range cr.Rules {
+		for _, res := range rule.Resources {
+			if res == "serviceaccounts" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func newReconciler(t *testing.T, objs ...client.Object) *AccountReconciler {
+	t.Helper()
+	return newReconcilerWithInterceptor(t, interceptor.Funcs{}, objs...)
+}
+
+func newReconcilerWithInterceptor(t *testing.T, funcs interceptor.Funcs, objs ...client.Object) *AccountReconciler {
 	t.Helper()
 	s := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(s); err != nil {
@@ -67,7 +105,7 @@ func newReconciler(t *testing.T, objs ...client.Object) *AccountReconciler {
 		t.Fatal(err)
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).
-		WithStatusSubresource(&authenticationv1alpha1.Account{}).Build()
+		WithStatusSubresource(&authenticationv1alpha1.Account{}).WithInterceptorFuncs(funcs).Build()
 	return &AccountReconciler{Client: c, Scheme: s}
 }
 
@@ -86,7 +124,10 @@ func TestServiceAccountImpersonationIsNamespaced(t *testing.T) {
 			Verbs: []string{"impersonate"}, ResourceNames: []string{"trickster"},
 		}},
 	}
-	r := newReconciler(t, acc, tokenSecret(acc.Name), old)
+	// left in a namespace the username no longer names
+	ref := *metav1.NewControllerRef(acc, authenticationv1alpha1.GroupVersion.WithKind("Account"))
+	stale := &rbac.Role{ObjectMeta: metav1.ObjectMeta{Namespace: "old-ns", Name: acc.Name + ".impersonate", OwnerReferences: []metav1.OwnerReference{ref}}}
+	r := newReconciler(t, acc, tokenSecret(acc.Name), old, stale, namespace("monitoring"))
 	if err := reconcileAccount(r, acc.Name); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
@@ -121,6 +162,10 @@ func TestServiceAccountImpersonationIsNamespaced(t *testing.T) {
 		rb.Subjects[0].Kind != "ServiceAccount" || rb.Subjects[0].Name != acc.Name ||
 		rb.Subjects[0].Namespace != common.AddonAgentInstallNamespace {
 		t.Errorf("RoleBinding = %+v / %+v", rb.RoleRef, rb.Subjects)
+	}
+
+	if err := r.Get(ctx, client.ObjectKeyFromObject(stale), &rbac.Role{}); !apierrors.IsNotFound(err) {
+		t.Errorf("Role in the old namespace still exists (err=%v)", err)
 	}
 
 	var rbs rbac.RoleBindingList
@@ -207,5 +252,80 @@ func TestInvalidUsernameIsRefused(t *testing.T) {
 				t.Errorf("phase = %q, want %q", got.Status.Phase, authenticationv1alpha1.AccountPhaseFailed)
 			}
 		})
+	}
+}
+
+func TestRoleFailureLeavesNoClusterWideGrant(t *testing.T) {
+	acc := account("ace.sa.monitoring.trickster", "system:serviceaccount:monitoring:trickster")
+	failRoles := interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if _, ok := obj.(*rbac.Role); ok {
+			return apierrors.NewForbidden(rbac.Resource("roles"), obj.GetName(), errors.New("denied"))
+		}
+		return c.Create(ctx, obj, opts...)
+	}}
+	r := newReconcilerWithInterceptor(t, failRoles, acc, tokenSecret(acc.Name), oldSAClusterRole(acc.Name), namespace("monitoring"))
+	if err := reconcileAccount(r, acc.Name); err == nil {
+		t.Fatal("Reconcile succeeded, want the Role error")
+	}
+	if grantsServiceAccounts(t, r, acc.Name) {
+		t.Error("ClusterRole still grants serviceaccounts impersonation in every namespace after the Role failed")
+	}
+}
+
+func TestMissingServiceAccountNamespaceIsRetried(t *testing.T) {
+	acc := account("ace.sa.monitoring.trickster", "system:serviceaccount:monitoring:trickster")
+	r := newReconciler(t, acc, tokenSecret(acc.Name), oldSAClusterRole(acc.Name))
+	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKey{Name: acc.Name}})
+	if err != nil || res.RequeueAfter <= 0 {
+		t.Fatalf("Reconcile = %+v, %v; want a requeue and no error", res, err)
+	}
+	if grantsServiceAccounts(t, r, acc.Name) {
+		t.Error("ClusterRole still grants serviceaccounts impersonation in every namespace")
+	}
+	var got authenticationv1alpha1.Account
+	if err := r.Get(context.Background(), client.ObjectKey{Name: acc.Name}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != authenticationv1alpha1.AccountPhaseCurrent || got.Status.ServiceAccountRef == nil {
+		t.Errorf("status = %q, serviceAccountRef = %v; want Current with a ref", got.Status.Phase, got.Status.ServiceAccountRef)
+	}
+}
+
+func TestEditedUsernameRevokesGatewayAccess(t *testing.T) {
+	acc := account("ace.user.4", "admin") // was ace.user.4, then edited
+	acc.Status.Phase = authenticationv1alpha1.AccountPhaseCurrent
+	acc.Status.ServiceAccountRef = &core.LocalObjectReference{Name: acc.Name}
+	ref := *metav1.NewControllerRef(acc, authenticationv1alpha1.GroupVersion.WithKind("Account"))
+	proxy := &rbac.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "ace.user.4.proxy", OwnerReferences: []metav1.OwnerReference{ref}},
+		RoleRef:    rbac.RoleRef{APIGroup: rbac.GroupName, Kind: "ClusterRole", Name: common.GatewayProxyClusterRole},
+	}
+	r := newReconciler(t, acc, tokenSecret(acc.Name), proxy)
+	if err := reconcileAccount(r, acc.Name); !errors.Is(err, reconcile.TerminalError(nil)) {
+		t.Fatalf("Reconcile error = %v, want a terminal error", err)
+	}
+	ctx := context.Background()
+	if err := r.Get(ctx, client.ObjectKey{Name: "ace.user.4.proxy"}, &rbac.ClusterRoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Errorf("proxy ClusterRoleBinding still exists (err=%v)", err)
+	}
+	var got authenticationv1alpha1.Account
+	if err := r.Get(ctx, client.ObjectKey{Name: acc.Name}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.ServiceAccountRef != nil {
+		t.Errorf("status.serviceAccountRef = %v, want nil", got.Status.ServiceAccountRef)
+	}
+}
+
+func TestStatusUpdateErrorIsRetried(t *testing.T) {
+	acc := account("ace.user.4", "admin")
+	acc.Status.Phase = authenticationv1alpha1.AccountPhaseCurrent
+	conflict := interceptor.Funcs{SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+		return apierrors.NewConflict(authenticationv1alpha1.GroupVersion.WithResource("accounts").GroupResource(), acc.Name, errors.New("conflict"))
+	}}
+	r := newReconcilerWithInterceptor(t, conflict, acc)
+	err := reconcileAccount(r, acc.Name)
+	if err == nil || errors.Is(err, reconcile.TerminalError(nil)) {
+		t.Fatalf("Reconcile error = %v, want a non-terminal error", err)
 	}
 }
