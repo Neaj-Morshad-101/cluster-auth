@@ -24,12 +24,12 @@ import (
 	"github.com/kluster-manager/cluster-auth/pkg/common"
 
 	strmod "gomodules.xyz/x/strings"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
 	cu "kmodules.xyz/client-go/client"
 	clusterv1 "open-cluster-management.io/api/cluster/v1"
@@ -211,42 +211,33 @@ func fanoutLabelValue(managedCSRB *authorizationv1alpha1.ManagedClusterSetRoleBi
 
 // listFanouts lists the ManagedClusterRoleBindings created for managedCSRB. A ManagedClusterRoleBinding
 // is one of them only if it has the fan-out name for its namespace and either carries the
-// FanoutOfLabel for managedCSRB or, if it has no FanoutOfLabel (created by an older version), carries
-// all of managedCSRB's labels. It never lists with an empty selector, which would match every
-// ManagedClusterRoleBinding on the hub.
+// FanoutOfLabel for managedCSRB or, if it has no FanoutOfLabel (created by an older version or for
+// a name too long to be a label value), carries all of managedCSRB's labels, and, when managedCSRB
+// has no labels, also its subjects and roleRef. Candidates are matched one by one; nothing is
+// selected by an empty label selector.
 func (r *ManagedClusterSetRoleBindingReconciler) listFanouts(ctx context.Context, managedCSRB *authorizationv1alpha1.ManagedClusterSetRoleBinding) ([]authorizationv1alpha1.ManagedClusterRoleBinding, error) {
-	var candidates []authorizationv1alpha1.ManagedClusterRoleBinding
-	if v, ok := fanoutLabelValue(managedCSRB); ok {
-		var list authorizationv1alpha1.ManagedClusterRoleBindingList
-		if err := r.List(ctx, &list, client.MatchingLabels{common.FanoutOfLabel: v}); err != nil {
-			return nil, err
-		}
-		candidates = append(candidates, list.Items...)
-	}
-	legacy := labels.SelectorFromSet(managedCSRB.Labels)
-	if !legacy.Empty() {
-		var list authorizationv1alpha1.ManagedClusterRoleBindingList
-		if err := r.List(ctx, &list, client.MatchingLabelsSelector{Selector: legacy}); err != nil {
-			return nil, err
-		}
-		candidates = append(candidates, list.Items...)
+	var list authorizationv1alpha1.ManagedClusterRoleBindingList
+	if err := r.List(ctx, &list); err != nil {
+		return nil, err
 	}
 
-	seen := sets.New[types.NamespacedName]()
-	fanouts := make([]authorizationv1alpha1.ManagedClusterRoleBinding, 0, len(candidates))
-	for _, mcrb := range candidates {
-		key := client.ObjectKeyFromObject(&mcrb)
-		if seen.Has(key) || mcrb.Name != fanoutName(managedCSRB, mcrb.Namespace) {
+	legacy := labels.SelectorFromSet(managedCSRB.Labels)
+	roleRef := authorizationv1alpha1.ClusterRoleRef(managedCSRB.RoleRef)
+	fanouts := make([]authorizationv1alpha1.ManagedClusterRoleBinding, 0)
+	for _, mcrb := range list.Items {
+		if mcrb.Name != fanoutName(managedCSRB, mcrb.Namespace) {
 			continue
 		}
 		if v, ok := mcrb.Labels[common.FanoutOfLabel]; ok {
 			if v != managedCSRB.Name {
 				continue
 			}
-		} else if legacy.Empty() || !legacy.Matches(labels.Set(mcrb.Labels)) {
+		} else if !legacy.Matches(labels.Set(mcrb.Labels)) {
+			continue
+		} else if legacy.Empty() &&
+			(!apiequality.Semantic.DeepEqual(mcrb.RoleRef, roleRef) || !apiequality.Semantic.DeepEqual(mcrb.Subjects, managedCSRB.Subjects)) {
 			continue
 		}
-		seen.Insert(key)
 		fanouts = append(fanouts, mcrb)
 	}
 	return fanouts, nil

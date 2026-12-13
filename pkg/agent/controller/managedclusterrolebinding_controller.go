@@ -24,6 +24,7 @@ import (
 	"github.com/kluster-manager/cluster-auth/pkg/utils"
 
 	rbac "k8s.io/api/rbac/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -165,17 +166,27 @@ func (r *ManagedClusterRoleBindingReconciler) addFinalizerIfNeeded(managedCRB *a
 }
 
 // deleteAssociatedResources deletes the ClusterRoleBinding and the RoleBindings that Reconcile
-// created for managedCRB. Reconcile names them after managedCRB and copies its labels, so only
-// objects with that name whose labels include managedCRB's labels are deleted. It never deletes
-// by label selector alone: an MCRB without labels gives an empty selector, which matches every
-// object on the cluster.
+// created for managedCRB. Reconcile names them after managedCRB, copies its labels (at creation)
+// and sets its roleRef and subjects, so only objects with that name, roleRef and subjects whose
+// labels include managedCRB's labels are deleted. It never deletes by label selector alone: an
+// MCRB without labels gives an empty selector, which matches every object on the cluster.
 func (r *ManagedClusterRoleBindingReconciler) deleteAssociatedResources(managedCRB *authzv1alpah1.ManagedClusterRoleBinding) error {
 	ctx := context.TODO()
-	sel := labels.SelectorFromSet(managedCRB.Labels)
+	sel := labels.SelectorFromSet(bindingLabels(managedCRB))
+	roleRef := rbac.RoleRef{
+		APIGroup: managedCRB.RoleRef.APIGroup,
+		Kind:     managedCRB.RoleRef.Kind,
+		Name:     managedCRB.RoleRef.Name,
+	}
+	subjects := getSubject(*managedCRB)
+	owned := func(name string, lbls map[string]string, ref rbac.RoleRef, subs []rbac.Subject) bool {
+		return name == managedCRB.Name && sel.Matches(labels.Set(lbls)) &&
+			ref == roleRef && apiequality.Semantic.DeepEqual(normSubjects(subs), normSubjects(subjects))
+	}
 
 	var crb rbac.ClusterRoleBinding
 	if err := r.SpokeClient.Get(ctx, client.ObjectKey{Name: managedCRB.Name}, &crb); err == nil {
-		if sel.Matches(labels.Set(crb.Labels)) {
+		if owned(crb.Name, crb.Labels, crb.RoleRef, crb.Subjects) {
 			if err := r.SpokeClient.Delete(ctx, &crb); client.IgnoreNotFound(err) != nil {
 				return err
 			}
@@ -205,7 +216,7 @@ func (r *ManagedClusterRoleBindingReconciler) deleteAssociatedResources(managedC
 	}
 	for i := range rbs {
 		rb := &rbs[i]
-		if rb.Name != managedCRB.Name || !sel.Matches(labels.Set(rb.Labels)) {
+		if !owned(rb.Name, rb.Labels, rb.RoleRef, rb.Subjects) {
 			continue
 		}
 		if err := r.SpokeClient.Delete(ctx, rb); client.IgnoreNotFound(err) != nil {
@@ -214,6 +225,25 @@ func (r *ManagedClusterRoleBindingReconciler) deleteAssociatedResources(managedC
 	}
 
 	return nil
+}
+
+// bindingLabels returns the labels of managedCRB that the bindings it created carry. The fan-out
+// label is set by the manager on MCRBs that may already have spoke bindings without it.
+func bindingLabels(managedCRB *authzv1alpah1.ManagedClusterRoleBinding) map[string]string {
+	out := make(map[string]string, len(managedCRB.Labels))
+	for k, v := range managedCRB.Labels {
+		if k != common.FanoutOfLabel {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func normSubjects(subs []rbac.Subject) []rbac.Subject {
+	if len(subs) == 0 {
+		return nil
+	}
+	return subs
 }
 
 // SetupWithManager sets up the controller with the Manager.

@@ -63,17 +63,34 @@ func deletingMCRB(lbls map[string]string, namespaces ...string) *authzv1alpah1.M
 	}
 }
 
+// agentSubjects and agentRoleRef are what the agent sets on the bindings of deletingMCRB.
+var (
+	agentSubjects = []rbac.Subject{{APIGroup: rbac.GroupName, Kind: rbac.UserKind, Name: "ace.user.1"}}
+	agentRoleRef  = rbac.RoleRef{APIGroup: rbac.GroupName, Kind: "ClusterRole", Name: "admin"}
+)
+
 func crb(name string, lbls map[string]string) *rbac.ClusterRoleBinding {
 	return &rbac.ClusterRoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: lbls},
+		RoleRef:    agentRoleRef,
+		Subjects:   agentSubjects,
+	}
+}
+
+// foreignCRB is a binding the agent did not create, e.g. the bootstrap cluster-admin binding.
+func foreignCRB(name string) *rbac.ClusterRoleBinding {
+	return &rbac.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
 		RoleRef:    rbac.RoleRef{APIGroup: rbac.GroupName, Kind: "ClusterRole", Name: "cluster-admin"},
+		Subjects:   []rbac.Subject{{APIGroup: rbac.GroupName, Kind: rbac.GroupKind, Name: "system:masters"}},
 	}
 }
 
 func rb(ns, name string, lbls map[string]string) *rbac.RoleBinding {
 	return &rbac.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, Labels: lbls},
-		RoleRef:    rbac.RoleRef{APIGroup: rbac.GroupName, Kind: "ClusterRole", Name: "admin"},
+		RoleRef:    agentRoleRef,
+		Subjects:   agentSubjects,
 	}
 }
 
@@ -115,14 +132,14 @@ func TestDeleteAssociatedResources(t *testing.T) {
 			mcrb: deletingMCRB(nil),
 			spoke: []client.Object{
 				crb("b1", nil),
-				crb("cluster-admin", nil),
+				foreignCRB("cluster-admin"),
 				crb("other", userLabels),
 				cr("admin", nil),
 				rb("kube-system", "system:controller:bootstrap-signer", nil),
 			},
 			wantGone: []client.Object{crb("b1", nil)},
 			wantKept: []client.Object{
-				crb("cluster-admin", nil),
+				foreignCRB("cluster-admin"),
 				crb("other", userLabels),
 				cr("admin", nil),
 				rb("kube-system", "system:controller:bootstrap-signer", nil),
@@ -135,10 +152,10 @@ func TestDeleteAssociatedResources(t *testing.T) {
 				rb("ns1", "b1", nil),
 				rb("ns1", "other", nil),
 				rb("ns2", "b1", nil),
-				crb("cluster-admin", nil),
+				foreignCRB("cluster-admin"),
 			},
 			wantGone: []client.Object{rb("ns1", "b1", nil)},
-			wantKept: []client.Object{rb("ns1", "other", nil), rb("ns2", "b1", nil), crb("cluster-admin", nil)},
+			wantKept: []client.Object{rb("ns1", "other", nil), rb("ns2", "b1", nil), foreignCRB("cluster-admin")},
 		},
 		{
 			name: "labels: bindings named after the MCRB with its labels, also in a namespace no longer listed",
@@ -154,6 +171,22 @@ func TestDeleteAssociatedResources(t *testing.T) {
 			},
 			wantGone: []client.Object{rb("ns1", "b1", nil), rb("ns2", "b1", nil), crb("b1", nil)},
 			wantKept: []client.Object{rb("ns1", "b2", nil), rb("ns3", "b1", nil), crb("b2", nil), cr("b1", nil)},
+		},
+		{
+			name: "upgrade: spoke binding without the fan-out label set later on the MCRB is deleted",
+			mcrb: deletingMCRB(map[string]string{
+				common.UserAuthLabel:                   "ace.user.1",
+				"authentication.k8s.appscode.com/mcrb": "b1",
+				common.FanoutOfLabel:                   "set-binding",
+			}, "ns1"),
+			spoke:    []client.Object{crb("b1", userLabels), rb("ns1", "b1", userLabels)},
+			wantGone: []client.Object{crb("b1", nil), rb("ns1", "b1", nil)},
+		},
+		{
+			name:     "no labels: a same-named binding with another roleRef and subjects is kept",
+			mcrb:     deletingMCRB(nil, "ns1"),
+			spoke:    []client.Object{foreignCRB("b1")},
+			wantKept: []client.Object{foreignCRB("b1")},
 		},
 		{
 			name: "labels: a binding with the MCRB's name but not its labels is kept",

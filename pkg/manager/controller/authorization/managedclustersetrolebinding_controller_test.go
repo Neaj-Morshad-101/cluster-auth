@@ -226,3 +226,21 @@ func TestClusterLeavingSetIsRevoked(t *testing.T) {
 		t.Fatalf("after leaving the set: %v, want none", got)
 	}
 }
+
+func TestReconcilePrunesLegacyFanoutsOfUnlabelledMCSRB(t *testing.T) {
+	b := mcsrb("b", "set-a", nil)
+	legacy := mcrb("c2", "b-c2", nil) // created by an older version, c2 left the set
+	legacy.Subjects = b.Subjects
+	legacy.RoleRef = authorizationv1alpha1.ClusterRoleRef(b.RoleRef)
+	r := newReconciler(t,
+		clusterSet("set-a"), cluster("c1", "set-a"), cluster("c2", "set-b"), cluster("c3", "set-b"),
+		b, legacy,
+		mcrb("c3", "b-c3", nil), // fan-out name, but another roleRef and subjects: not ours
+	)
+	reconcileMCSRB(t, r, "b")
+
+	want := []string{"c1/b-c1", "c3/b-c3"}
+	if got := mcrbs(t, r.Client); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("ManagedClusterRoleBindings = %v, want %v", got, want)
+	}
+}
