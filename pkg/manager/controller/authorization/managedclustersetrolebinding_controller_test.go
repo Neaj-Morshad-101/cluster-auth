@@ -102,7 +102,8 @@ func reconcileMCSRB(t *testing.T, r *ManagedClusterSetRoleBindingReconciler, nam
 
 func TestReconcileDoesNotPruneWithEmptySelector(t *testing.T) {
 	// An MCSRB without labels must not prune ManagedClusterRoleBindings it did not create.
-	r := newReconciler(t,
+	r := newReconciler(
+		t,
 		clusterSet("set-a"), cluster("c1", "set-a"), cluster("c2", "set-b"),
 		mcsrb("b", "set-a", nil),
 		mcrb("c1", "ace.user.4.aaaaa", nil),
@@ -127,7 +128,8 @@ func TestReconcileDoesNotPruneWithEmptySelector(t *testing.T) {
 func TestReconcilePrunesOwnFanouts(t *testing.T) {
 	lbls := map[string]string{common.UserAuthLabel: "ace.user.4", "authentication.k8s.appscode.com/mcsrb": "b"}
 	withFanout := map[string]string{common.UserAuthLabel: "ace.user.4", "authentication.k8s.appscode.com/mcsrb": "b", common.FanoutOfLabel: "b"}
-	r := newReconciler(t,
+	r := newReconciler(
+		t,
 		clusterSet("set-a"), cluster("c1", "set-a"), cluster("c2", "set-b"), cluster("c3", "set-b"),
 		mcsrb("b", "set-a", lbls),
 		mcrb("c1", "b-c1", lbls),             // member, created before the fan-out label existed
@@ -157,7 +159,8 @@ func TestFinalizerDeletesOnlyOwnFanouts(t *testing.T) {
 		now := metav1.Now()
 		b.DeletionTimestamp = &now
 		b.Finalizers = []string{common.HubAuthorizationFinalizer}
-		r := newReconciler(t,
+		r := newReconciler(
+			t,
 			clusterSet("set-a"), cluster("c1", "set-a"),
 			b,
 			mcrb("c1", "b-c1", map[string]string{common.FanoutOfLabel: "b"}),
@@ -178,7 +181,8 @@ func TestFinalizerDeletesOnlyOwnFanouts(t *testing.T) {
 }
 
 func TestMapManagedClusterToManagedClusterSetRoleBindings(t *testing.T) {
-	r := newReconciler(t,
+	r := newReconciler(
+		t,
 		clusterSet("set-a"), clusterSet("set-b"),
 		mcsrb("on-a", "set-a", nil),
 		mcsrb("on-b", "set-b", nil),
@@ -232,7 +236,8 @@ func TestReconcilePrunesLegacyFanoutsOfUnlabelledMCSRB(t *testing.T) {
 	legacy := mcrb("c2", "b-c2", nil) // created by an older version, c2 left the set
 	legacy.Subjects = b.Subjects
 	legacy.RoleRef = authorizationv1alpha1.ClusterRoleRef(b.RoleRef)
-	r := newReconciler(t,
+	r := newReconciler(
+		t,
 		clusterSet("set-a"), cluster("c1", "set-a"), cluster("c2", "set-b"), cluster("c3", "set-b"),
 		b, legacy,
 		mcrb("c3", "b-c3", nil), // fan-out name, but another roleRef and subjects: not ours

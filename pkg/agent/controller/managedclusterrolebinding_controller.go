@@ -178,6 +178,9 @@ func (r *ManagedClusterRoleBindingReconciler) deleteAssociatedResources(managedC
 		Kind:     managedCRB.RoleRef.Kind,
 		Name:     managedCRB.RoleRef.Name,
 	}
+	if roleRef.APIGroup == "" {
+		roleRef.APIGroup = rbac.GroupName // the API server defaults it on the binding
+	}
 	subjects := getSubject(*managedCRB)
 	owned := func(name string, lbls map[string]string, ref rbac.RoleRef, subs []rbac.Subject) bool {
 		if name != managedCRB.Name || !sel.Matches(labels.Set(lbls)) {

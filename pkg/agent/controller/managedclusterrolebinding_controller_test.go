@@ -203,6 +203,16 @@ func TestDeleteAssociatedResources(t *testing.T) {
 			wantGone: []client.Object{crb("b1", nil)},
 		},
 		{
+			name: "no labels: MCRB roleRef with an empty apiGroup, spoke binding with the defaulted one",
+			mcrb: func() *authzv1alpah1.ManagedClusterRoleBinding {
+				m := deletingMCRB(nil)
+				m.RoleRef.APIGroup = ""
+				return m
+			}(),
+			spoke:    []client.Object{crb("b1", nil)},
+			wantGone: []client.Object{crb("b1", nil)},
+		},
+		{
 			name:     "no labels: a same-named binding with another roleRef and subjects is kept",
 			mcrb:     deletingMCRB(nil, "ns1"),
 			spoke:    []client.Object{foreignCRB("b1")},
